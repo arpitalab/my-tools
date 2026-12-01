@@ -1,25 +1,16 @@
-"""Line our flags up with the master sheet, ready to copy and paste.
+"""Line up bio_flags.csv with the master sheet, ready to copy and paste.
 
-Reads the master Excel sheet (all proposals, in its own order) and our flags (as
-bio_triage_app.py shows them), and writes three columns, proposal ID, our flag and
-your comment (from bio_flags.csv), with exactly one row per master row in the
-master's order. Master rows we didn't
-flag get an empty flag, so a single paste lines up row for row. The master is only
-read, never changed.
+Reads the proposal IDs in column A of the master Excel sheet (read only, never
+changed) and writes three columns in the master's row order:
 
-    # flags as the triage app shows them (recommendation + your overrides in bio_flags.csv)
-    python align_flags.py master.xlsx
-    python align_flags.py master.xlsx --sheet "All proposals" --id-col "Proposal ID"
+    proposal_id | our_flag (my_flag from bio_flags.csv) | comment (from bio_flags.csv)
 
-    # or from a file exported with the app's Download button
-    python align_flags.py master.xlsx bio_triage.csv
+Master proposals with no row in bio_flags.csv are left blank.
 
-Writes output/aligned_flags.xlsx and .csv (local), and prints:
-  - which master row the first output row belongs to (where to start pasting)
-  - flagged proposals that are NOT in the master (they need adding by hand)
-  - master IDs that appear more than once
+    python align_flags.py master.xlsx                         # bio_flags.csv from output/ai_datasets_r08/
+    python align_flags.py master.xlsx path/to/bio_flags.csv --sheet "All proposals"
 
-Paste with any filters in the master turned off, or Excel will skip hidden rows.
+Writes output/aligned_flags.xlsx and .csv (local). Paste with filters off.
 """
 
 import argparse
@@ -140,32 +131,64 @@ def flags_from_app(pool: Path) -> tuple[dict, dict]:
     return flags, comments
 
 
+def read_flags_file(path: Path, fill_from_app: bool) -> tuple[dict, dict]:
+    """flags + comments straight from bio_flags.csv (my_flag, comment). With
+    fill_from_app, proposals whose my_flag is empty get the app's recommendation."""
+    if not path.is_file():
+        sys.exit(f"{path} not found")
+    df = pd.read_csv(path, dtype=str).fillna("")
+    cols = {c.lower(): c for c in df.columns}
+    fc = cols.get("my_flag") or cols.get("flag")
+    cc = cols.get("comment")
+    idc = cols.get("id") or cols.get("proposal_id")
+    if idc is None or fc is None:
+        sys.exit(f"{path} needs an id column and a my_flag (or flag) column; it has {list(df.columns)}")
+    flags, comments = {}, {}
+    if fill_from_app:
+        flags, _ = flags_from_app(path.parent / "final_pool.csv")
+    for _, r in df.iterrows():
+        pid = clean_id(r[idc])
+        if not pid:
+            continue
+        if r[fc].strip():
+            flags[pid] = r[fc].strip()
+        if cc and r[cc].strip():
+            comments[pid] = r[cc].strip()
+    return flags, comments
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("master", help="the master Excel sheet (read only)")
-    ap.add_argument("flags", nargs="?",
-                    help="optional: a bio_triage.csv/.xlsx export from the app. Default: rebuild the flags "
-                         "from final_pool.csv + bio_flags.csv exactly as the app shows them")
-    ap.add_argument("--pool", default="output/ai_datasets_r08/final_pool.csv",
-                    help="final_pool.csv; bio_flags.csv is read from the same folder")
-    ap.add_argument("--sheet", help="master sheet name (default: the sheet with the most proposal IDs)")
-    ap.add_argument("--id-col", help="master ID column: its header text, or its number (1 = column A). "
-                                     "Default: the column with the most 7-digit IDs")
-    ap.add_argument("--flag-col", default="flag", help="flag column in the flags file (default: flag)")
-    ap.add_argument("--blank", default="", help="what to write for master rows we didn't flag (default: empty)")
+    ap.add_argument("master", help="the master Excel sheet (read only); proposal IDs are read from column A")
+    ap.add_argument("flags", nargs="?", default="output/ai_datasets_r08/bio_flags.csv",
+                    help="bio_flags.csv (default: output/ai_datasets_r08/bio_flags.csv)")
+    ap.add_argument("--sheet", help="master sheet name (default: the first sheet)")
+    ap.add_argument("--fill-recommended", action="store_true",
+                    help="where bio_flags.csv has no flag, use the triage app's recommendation "
+                         "(default: leave it blank)")
     ap.add_argument("--out", default="output/aligned_flags")
     args = ap.parse_args()
 
-    fp = Path(args.flags) if args.flags else None
-    if fp and fp.name.startswith("bio_flags"):  # overrides only: rebuild the full set from that folder
-        print(f"{fp.name} holds only your overrides; rebuilding every flag as the triage app does")
-        args.pool = str(fp.parent / "final_pool.csv")
-        fp = None
-    flags, comments = load_flags(fp, args.flag_col) if fp else flags_from_app(Path(args.pool))
+    flags, comments = read_flags_file(Path(args.flags), args.fill_recommended)
 
-    sheet, header, first_row, ids, raw = load_master(Path(args.master), args.sheet, args.id_col)
-    out_rows = [(pid or raw_v, flags.get(pid, args.blank) if pid else "", comments.get(pid, "") if pid else "")
-                for pid, raw_v in zip(ids, raw)]
+    mp = Path(args.master)
+    if mp.suffix.lower() in (".xlsx", ".xlsm", ".xls"):
+        raw = pd.read_excel(mp, sheet_name=args.sheet if args.sheet else 0, header=None, dtype=str, usecols=[0])
+    else:
+        raw = pd.read_csv(mp, header=None, dtype=str, usecols=[0])
+    col = raw.iloc[:, 0]
+    ids = col.map(clean_id)
+    first, last = ids.first_valid_index(), ids.last_valid_index()
+    if first is None:
+        sys.exit("no 7-digit proposal IDs found in column A of the master")
+    body = col.iloc[first:last + 1]
+    out_rows = []
+    for v in body:
+        pid = clean_id(v)
+        if pid:
+            out_rows.append((pid, flags.get(pid, ""), comments.get(pid, "")))
+        else:
+            out_rows.append((str(v) if pd.notna(v) else "", "", ""))
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -177,32 +200,21 @@ def main():
     except ImportError:
         wrote = f"{out.with_suffix('.csv')} (no openpyxl, so no .xlsx)"
 
-    in_master = {p for p in ids if p}
-    missing = sorted(p for p in flags if p not in in_master)
-    dups = sorted({p for p in ids if p and ids.count(p) > 1})
-    counts = pd.Series([f for _, f, _ in out_rows if f]).value_counts()
-    lost_comments = sorted(p for p in comments if p not in in_master and p not in flags)
-    print(f"master: sheet {sheet!r}, ID column header {header!r}, {len(ids)} rows "
-          f"(Excel rows {first_row}-{first_row + len(ids) - 1}), {len(in_master)} distinct IDs")
-    print(f"flags: {len(flags)} proposals; matched in master: {len(flags) - len(missing)}; "
-          f"written: " + ", ".join(f"{k} = {v}" for k, v in counts.items()))
+    in_master = {r[0] for r in out_rows if clean_id(r[0])}
+    ours = set(flags) | set(comments)
+    missing = sorted(ours - in_master)
+    first_row = first + 1
+    print(f"master column A: {len(out_rows)} rows (Excel rows {first_row}-{first_row + len(out_rows) - 1}), "
+          f"{len(in_master)} distinct IDs")
+    print(f"{args.flags}: {len(flags)} flags, {len(comments)} comments")
+    print(f"written: {sum(1 for r in out_rows if r[1])} rows with a flag, "
+          f"{sum(1 for r in out_rows if r[2])} with a comment; the rest are blank")
     if missing:
-        print(f"! {len(missing)} flagged proposals are NOT in the master: {', '.join(missing[:20])}"
-              + (" ..." if len(missing) > 20 else ""))
-    n_com = sum(1 for _, _, c in out_rows if c)
-    print(f"comments written: {n_com} rows")
-    if lost_comments:
-        print(f"! {len(lost_comments)} commented (unflagged) proposals are NOT in the master: "
-              f"{', '.join(lost_comments[:20])}" + (" ..." if len(lost_comments) > 20 else ""))
-    if dups:
-        print(f"! {len(dups)} IDs appear more than once in the master (each copy gets the flag): "
-              f"{', '.join(dups[:10])}" + (" ..." if len(dups) > 10 else ""))
-    blanks = sum(1 for p in ids if not p)
-    if blanks:
-        print(f"  {blanks} master rows in that range have no ID; their flag is left empty")
+        print(f"! {len(missing)} proposals in {Path(args.flags).name} are NOT in the master: "
+              f"{', '.join(missing[:20])}" + (" ..." if len(missing) > 20 else ""))
     print(f"wrote {wrote}")
-    print(f"paste: copy the our_flag and comment columns (without headers) into the master starting at row {first_row}, "
-          "with filters off. Check a few rows: proposal_id should match the master's ID on the same row.")
+    print(f"paste: copy our_flag and comment (without headers) into the master starting at row {first_row}, "
+          "with filters off.")
 
 
 if __name__ == "__main__":
