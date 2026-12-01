@@ -1,8 +1,9 @@
 """Line our flags up with the master sheet, ready to copy and paste.
 
 Reads the master Excel sheet (all proposals, in its own order) and our flags (as
-bio_triage_app.py shows them), and writes two columns, proposal ID and our flag,
-with exactly one row per master row in the master's order. Master rows we didn't
+bio_triage_app.py shows them), and writes three columns, proposal ID, our flag and
+your comment (from bio_flags.csv), with exactly one row per master row in the
+master's order. Master rows we didn't
 flag get an empty flag, so a single paste lines up row for row. The master is only
 read, never changed.
 
@@ -72,25 +73,28 @@ def load_master(path: Path, sheet, id_col):
     return name, header, first + 1, [clean_id(v) or "" for v in body], [str(v) if pd.notna(v) else "" for v in body]
 
 
-def load_flags(path: Path, flag_col: str) -> dict:
-    flags = {}
+def load_flags(path: Path, flag_col: str) -> tuple[dict, dict]:
+    flags, comments = {}, {}
     for name, df in read_table(path).items():
         cols = {c.lower(): c for c in df.columns}
         idc = cols.get("id") or cols.get("proposal_id") or next(
             (c for c in df.columns if df[c].map(lambda v: clean_id(v) is not None).mean() > 0.5), None)
         fc = cols.get(flag_col.lower())
+        cc = cols.get("comment")
         if idc is None or fc is None:
             continue  # e.g. a notes sheet
-        for i, f in zip(df[idc], df[fc]):
+        for i, f, c in zip(df[idc], df[fc], df[cc] if cc else [""] * len(df)):
             pid = clean_id(i)
             if pid and isinstance(f, str) and f.strip():
                 flags[pid] = f.strip()
+            if pid and isinstance(c, str) and c.strip():
+                comments[pid] = c.strip()
     if not flags:
         sys.exit(f"no id + '{flag_col}' columns with values found in {path}")
-    return flags
+    return flags, comments
 
 
-def flags_from_app(pool: Path) -> dict:
+def flags_from_app(pool: Path) -> tuple[dict, dict]:
     """The triage app's final flags: its recommendation for every BIO-relevant
     proposal, then your overrides from bio_flags.csv (which stores only overrides)."""
     import logging
@@ -120,15 +124,20 @@ def flags_from_app(pool: Path) -> dict:
     d = d[rel]
     flags = dict(zip(d["id"], d.apply(ns["recommend"], axis=1).map(lambda t: t[0])))
     fp = pool.parent / "bio_flags.csv"
-    n_over = 0
+    n_over, comments = 0, {}
     if fp.is_file():
         for _, r in pd.read_csv(fp, dtype=str).fillna("").iterrows():
+            pid = clean_id(r.get("id", ""))
+            if not pid:
+                continue
             if r.get("my_flag") in ("1", "2", "x"):
-                flags[r["id"]] = r["my_flag"]
+                flags[pid] = r["my_flag"]
                 n_over += 1
+            if str(r.get("comment", "")).strip():
+                comments[pid] = str(r["comment"]).strip()
     print(f"flags rebuilt as in the triage app: {len(flags)} proposals ({n_over} overridden by you, "
-          f"from {fp if fp.is_file() else 'no bio_flags.csv'})")
-    return flags
+          f"{len(comments)} with comments, from {fp if fp.is_file() else 'no bio_flags.csv'})")
+    return flags, comments
 
 
 def main():
@@ -152,14 +161,15 @@ def main():
         print(f"{fp.name} holds only your overrides; rebuilding every flag as the triage app does")
         args.pool = str(fp.parent / "final_pool.csv")
         fp = None
-    flags = load_flags(fp, args.flag_col) if fp else flags_from_app(Path(args.pool))
+    flags, comments = load_flags(fp, args.flag_col) if fp else flags_from_app(Path(args.pool))
 
     sheet, header, first_row, ids, raw = load_master(Path(args.master), args.sheet, args.id_col)
-    out_rows = [(pid or raw_v, flags.get(pid, args.blank) if pid else "") for pid, raw_v in zip(ids, raw)]
+    out_rows = [(pid or raw_v, flags.get(pid, args.blank) if pid else "", comments.get(pid, "") if pid else "")
+                for pid, raw_v in zip(ids, raw)]
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    df = pd.DataFrame(out_rows, columns=["proposal_id", "our_flag"])
+    df = pd.DataFrame(out_rows, columns=["proposal_id", "our_flag", "comment"])
     df.to_csv(out.with_suffix(".csv"), index=False)
     try:
         df.to_excel(out.with_suffix(".xlsx"), index=False)
@@ -170,7 +180,8 @@ def main():
     in_master = {p for p in ids if p}
     missing = sorted(p for p in flags if p not in in_master)
     dups = sorted({p for p in ids if p and ids.count(p) > 1})
-    counts = pd.Series([f for _, f in out_rows if f]).value_counts()
+    counts = pd.Series([f for _, f, _ in out_rows if f]).value_counts()
+    lost_comments = sorted(p for p in comments if p not in in_master and p not in flags)
     print(f"master: sheet {sheet!r}, ID column header {header!r}, {len(ids)} rows "
           f"(Excel rows {first_row}-{first_row + len(ids) - 1}), {len(in_master)} distinct IDs")
     print(f"flags: {len(flags)} proposals; matched in master: {len(flags) - len(missing)}; "
@@ -178,6 +189,11 @@ def main():
     if missing:
         print(f"! {len(missing)} flagged proposals are NOT in the master: {', '.join(missing[:20])}"
               + (" ..." if len(missing) > 20 else ""))
+    n_com = sum(1 for _, _, c in out_rows if c)
+    print(f"comments written: {n_com} rows")
+    if lost_comments:
+        print(f"! {len(lost_comments)} commented (unflagged) proposals are NOT in the master: "
+              f"{', '.join(lost_comments[:20])}" + (" ..." if len(lost_comments) > 20 else ""))
     if dups:
         print(f"! {len(dups)} IDs appear more than once in the master (each copy gets the flag): "
               f"{', '.join(dups[:10])}" + (" ..." if len(dups) > 10 else ""))
@@ -185,7 +201,7 @@ def main():
     if blanks:
         print(f"  {blanks} master rows in that range have no ID; their flag is left empty")
     print(f"wrote {wrote}")
-    print(f"paste: copy the our_flag column (without its header) into the master starting at row {first_row}, "
+    print(f"paste: copy the our_flag and comment columns (without headers) into the master starting at row {first_row}, "
           "with filters off. Check a few rows: proposal_id should match the master's ID on the same row.")
 
 
