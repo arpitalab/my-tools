@@ -7,6 +7,7 @@ example in a rubric .md, so the schema always matches the rubric's own keys.
 It reads the last ```json block in the rubric (like "Part C - Required output format"
 in the r08 rubric) and turns each placeholder into a type:
     <score>                         integer; 0..--dim-max inside dimension_scores, 0..--overall-max elsewhere
+                                    (with --continuous: a number from 0 to 1)
     <true | false>                  boolean
     "<A | B | C>"                   one of A, B, C
     "<one of: A, B, C>"             one of A, B, C
@@ -32,7 +33,27 @@ def find_block(md: str) -> str:
 
 def to_json(block: str):
     # unquoted placeholders such as <score> or <true | false> -> quoted markers
-    fixed = re.sub(r'(:\s*|\[\s*|,\s*)<([^<>"\n]*)>', lambda m: f'{m.group(1)}"@@RAW@@{m.group(2)}"', block)
+    out, i, in_str = [], 0, False
+    while i < len(block):
+        ch = block[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\":
+                out.append(block[i + 1:i + 2])
+                i += 1
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+            out.append(ch)
+        elif ch == "<" and ">" in block[i:]:
+            j = block.index(">", i)
+            out.append('"@@RAW@@' + block[i + 1:j].replace('"', "'") + '"')
+            i = j
+        else:
+            out.append(ch)
+        i += 1
+    fixed = "".join(out)
     fixed = re.sub(r",(\s*[}\]])", r"\1", fixed)  # trailing commas
     try:
         return json.loads(fixed)
@@ -77,6 +98,8 @@ def schema_for(v, path, a):
             if re.fullmatch(r"(?i)true\s*\|\s*false|false\s*\|\s*true|bool(?:ean)?", raw):
                 return {"type": "boolean"}
             if re.search(r"(?i)score|int|number|\d", raw):
+                if a.continuous:
+                    return {"type": "number", "minimum": 0, "maximum": 1}
                 top = a.dim_max if "dimension_scores" in path else a.overall_max
                 return {"type": "integer", "enum": list(range(0, top + 1))}
             opts = options(raw)
@@ -109,6 +132,8 @@ def main():
     ap.add_argument("rubric")
     ap.add_argument("--dim-max", type=int, default=3, help="top dimension score (default 3, i.e. 0-3)")
     ap.add_argument("--overall-max", type=int, default=5, help="top overall score (default 5, i.e. 0-5)")
+    ap.add_argument("--continuous", action="store_true",
+                    help="scores are decimals from 0 to 1 (e.g. 0.63) instead of whole numbers")
     ap.add_argument("--out", help="default: <rubric name without -rubric>-schema.json next to the rubric")
     a = ap.parse_args()
 
@@ -118,8 +143,9 @@ def main():
     out = Path(a.out) if a.out else rp.with_name(re.sub(r"-?rubric$", "", rp.stem) + "-schema.json")
     out.write_text(json.dumps(schema, indent=2) + "\n")
     print("\n".join(describe(schema)))
-    print(f"\nwrote {out}  (dimension scores 0-{a.dim_max}, overall 0-{a.overall_max}; "
-          "change with --dim-max / --overall-max)")
+    rng = "all scores 0-1 decimals" if a.continuous else \
+        f"dimension scores 0-{a.dim_max}, overall 0-{a.overall_max}; change with --dim-max / --overall-max"
+    print(f"\nwrote {out}  ({rng})")
 
 
 if __name__ == "__main__":
