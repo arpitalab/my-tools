@@ -1,22 +1,26 @@
 """CISE program dashboard: results of the CISE program-fit pass (pdf_batch_extract.py with
 a CISE program rubric), one row per proposal.
 
-Shows, for each proposal: the primary CISE program, secondary programs, a 0-3 score for
-each of the 13 programs, the role of computing (research advance / infrastructure service /
-applies existing methods / mixed), the OAC track and the provisional call.
+Scores: the r03 rubric gives each of the 13 programs two 0-3 scores, `serves` (whose
+research the dataset's content and users belong to) and `builds` (how much the proposal's
+own computing work advances that program). The sidebar slider sets the weight:
+    combined fit = w x serves + (1 - w) x builds        (default w = 0.5)
+Primary program = highest combined fit (ties: the model's own pick, else higher serves);
+secondary = other programs with combined fit >= 2. r01/r02 results (one score per
+program) are read too, with that score used as the combined fit.
 
-Checks the model's own consistency, in the "Checks" column:
-  - primary_not_top: the primary program is not one of the highest-scoring programs
-  - call_vs_rules: the call differs from the rubric's rules re-applied to the model's
-    own scores and role, in order:
-        every score <= 1                                 -> no_cise_home
-        role applies_existing and primary is not OAC     -> domain_lead_likely
-        primary OAC with score >= 2                      -> oac
-        primary score 3 and role research_advance/mixed  -> cise_core
-        otherwise                                        -> unclear
+The call is the rubric's rules applied to the combined fit, in order:
+    every program < 1.5                               -> no_cise_home
+    role applies_existing and primary is not OAC      -> domain_lead_likely
+    primary OAC with fit >= 2                         -> oac
+    primary fit >= 2.5 and role research_advance/mixed -> cise_core
+    otherwise                                         -> unclear
+
+The "Checks" column flags proposals to read yourself:
+  - model_primary_differs / model_call_differs: the model's own pick differs from the
+    weighted one (expected sometimes when you move the slider)
   - role_vs_primary: primary OAC with role research_advance, or role
-    infrastructure_service with a primary other than OAC (the rules allow both; read them)
-  - secondary_low: a listed secondary program scores below 2
+    infrastructure_service with a primary other than OAC
 
     streamlit run cise_dashboard.py
     streamlit run cise_dashboard.py -- --results output/cise_prog \
@@ -38,7 +42,7 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
-APP_VERSION = "1.1"
+APP_VERSION = "2.0"
 
 PROGRAMS = {
     "AF": "Algorithmic Foundations",
@@ -116,65 +120,92 @@ def _stamp(path: Path) -> float:
     return path.stat().st_mtime if path.is_file() else 0.0
 
 
-def rule_call(scores: dict, role: str, primary: str) -> str:
-    vals = [v for v in scores.values() if v is not None]
-    if not vals or max(vals) <= 1:
+def rule_call(fit: dict, role: str, primary: str) -> str:
+    """The rubric's rules on combined fit (0-3; for r01/r02 results this is the plain score)."""
+    vals = [v for v in fit.values() if v is not None]
+    if not vals or max(vals) < 1.5:
         return "no_cise_home"
     if role == "applies_existing" and primary != "OAC":
         return "domain_lead_likely"
-    ps = scores.get(primary)
-    if primary == "OAC" and (ps or 0) >= 2:
+    ps = fit.get(primary) or 0
+    if primary == "OAC" and ps >= 2:
         return "oac"
-    if ps == 3 and role in ("research_advance", "mixed"):
+    if ps >= 2.5 and role in ("research_advance", "mixed"):
         return "cise_core"
     return "unclear"
 
 
+def _pair(v):
+    """r03: {"serves": s, "builds": b}; r01/r02: one integer, used for both."""
+    if isinstance(v, dict):
+        return _int(v.get("serves")), _int(v.get("builds"))
+    x = _int(v)
+    return x, x
+
+
 @st.cache_data(show_spinner="Reading results…")
 def load(path_str: str, stamp: float):
+    """Raw model output, one row per proposal (weight-independent)."""
     rows, detail = [], {}
     for r in _records(Path(path_str)):
         pid = Path(str(r.get("file", ""))).stem
-        scores = {k: _int(_get(r, "program_scores", k)) for k in KEYS}
-        primary = str(_get(r, "primary_program", "program", default="") or "")
-        role = str(_get(r, "cise_role", "level", default="") or "")
-        call = str(_get(r, "provisional_call", "call", default="") or "")
-        secondary = _list(r.get("secondary_programs"))
-        top = max([v for v in scores.values() if v is not None] or [0])
-
-        checks = []
-        if primary and scores.get(primary) is not None and scores[primary] < top:
-            checks.append("primary_not_top")
-        expected = rule_call(scores, role, primary)
-        if call and call != expected:
-            checks.append(f"call_vs_rules (rules say {expected})")
-        if primary == "OAC" and role == "research_advance":
-            checks.append("role_vs_primary (OAC but research_advance)")
-        elif role == "infrastructure_service" and primary and primary != "OAC":
-            checks.append(f"role_vs_primary (infrastructure_service but {primary})")
-        low = [s for s in secondary if (scores.get(s) or 0) < 2]
-        if low:
-            checks.append("secondary_low: " + ", ".join(low))
-
-        rows.append({
-            "id": pid,
-            "primary": primary,
-            "primary_score": scores.get(primary),
-            "secondary": ", ".join(secondary),
-            "call": call,
-            "role": role,
-            "oac_track": str(r.get("oac_track") or ""),
-            "top_score": top,
-            **scores,
-            "contribution": str(r.get("computing_contribution") or ""),
-            "summary": str(_get(r, "provisional_call", "summary", default="") or ""),
-            "checks": "; ".join(checks),
-        })
+        row = {"id": pid,
+               "model_primary": str(_get(r, "primary_program", "program", default="") or ""),
+               "model_secondary": ", ".join(_list(r.get("secondary_programs"))),
+               "model_call": str(_get(r, "provisional_call", "call", default="") or ""),
+               "role": str(_get(r, "cise_role", "level", default="") or ""),
+               "oac_track": str(r.get("oac_track") or ""),
+               "contribution": str(r.get("computing_contribution") or ""),
+               "summary": str(_get(r, "provisional_call", "summary", default="") or ""),
+               "split": False}
+        for k in KEYS:
+            raw = _get(r, "program_scores", k)
+            row["split"] |= isinstance(raw, dict)
+            row[f"{k}_s"], row[f"{k}_b"] = _pair(raw)
+        rows.append(row)
         detail[pid] = r
     df = pd.DataFrame(rows)
     if len(df):
         df = df.drop_duplicates("id", keep="last").sort_values("id").reset_index(drop=True)
     return df, detail
+
+
+def derive(raw: pd.DataFrame, w: float) -> pd.DataFrame:
+    """Combined fit per program = w*serves + (1-w)*builds; primary, secondaries, call and
+    checks follow from it."""
+    df = raw.copy()
+    for k in KEYS:
+        s, b = df[f"{k}_s"].astype(float), df[f"{k}_b"].astype(float)
+        df[k] = (w * s.fillna(0) + (1 - w) * b.fillna(0)).round(2).where(s.notna() | b.notna())
+    out = {"primary": [], "primary_score": [], "secondary": [], "call": [], "top_score": [], "checks": []}
+    for _, r in df.iterrows():
+        fit = {k: (None if pd.isna(r[k]) else float(r[k])) for k in KEYS}
+        top = max([v for v in fit.values() if v is not None] or [0.0])
+        best = [k for k in KEYS if fit[k] is not None and fit[k] == top]
+        if r["model_primary"] in best:
+            primary = r["model_primary"]
+        else:  # tie-break toward the data's own area, as the rubric says
+            primary = max(best, key=lambda k: r[f"{k}_s"] or 0) if best else ""
+        sec = sorted((k for k in KEYS if k != primary and (fit[k] or 0) >= 2), key=lambda k: -fit[k])
+        call = rule_call(fit, r["role"], primary)
+        checks = []
+        if r["model_primary"] and r["model_primary"] != primary:
+            checks.append(f"model_primary_differs (model: {r['model_primary']})")
+        if r["model_call"] and r["model_call"] != call:
+            checks.append(f"model_call_differs (model: {r['model_call']})")
+        if primary == "OAC" and r["role"] == "research_advance":
+            checks.append("role_vs_primary (OAC but research_advance)")
+        elif r["role"] == "infrastructure_service" and primary and primary != "OAC":
+            checks.append(f"role_vs_primary (infrastructure_service but {primary})")
+        out["primary"].append(primary)
+        out["primary_score"].append(fit.get(primary))
+        out["secondary"].append(", ".join(sec))
+        out["call"].append(call)
+        out["top_score"].append(top)
+        out["checks"].append("; ".join(checks))
+    for c, vals in out.items():
+        df[c] = vals
+    return df
 
 
 @st.cache_data(show_spinner=False)
@@ -212,7 +243,19 @@ def main():
     st.set_page_config(page_title="CISE programs", layout="wide")
     a = cli()
     res_p = Path(a.results)
-    df, detail = load(str(res_p), _stamp(res_p))
+    raw, detail = load(str(res_p), _stamp(res_p))
+    split = bool(len(raw)) and bool(raw["split"].any())
+    with st.sidebar:
+        st.header("Weighting")
+        if split:
+            w = st.slider("Weight on serves (whose research the data serves); the rest goes to builds "
+                          "(the proposal's own computing work)", 0.0, 1.0, 0.5, 0.05)
+            st.caption(f"combined fit = {w:.2f} × serves + {1 - w:.2f} × builds")
+        else:
+            w = 0.5
+            st.caption("These results have one score per program (r01/r02 rubric), so there is nothing to weight.")
+        st.divider()
+    df = derive(raw, w) if len(raw) else raw
     pool = load_pool(a.pool, _stamp(Path(a.pool)))
     if len(df) and len(pool) > 0:
         df = df.merge(pool, on="id", how="left")
@@ -232,7 +275,7 @@ def main():
         f_call = st.multiselect("Call", CALLS)
         f_role = st.multiselect("Role of computing", ROLES)
         f_prog = st.selectbox("Program queue: any proposal scoring at least…", ["(none)"] + KEYS)
-        f_min = st.slider("…this score in that program", 1, 3, 2, disabled=f_prog == "(none)")
+        f_min = st.slider("…this combined fit in that program", 1.0, 3.0, 2.0, 0.5, disabled=f_prog == "(none)")
         f_checks = st.checkbox("Only proposals with a consistency flag", False)
         f_text = st.text_input("Search title / summary / contribution")
         st.divider()
@@ -274,7 +317,7 @@ def main():
                 st.altair_chart(hbar(v["primary"].replace("", "(none)").value_counts(), "program"),
                                 use_container_width=True)
             with r:
-                st.subheader("Programs scored 2 or 3 (primary or secondary)")
+                st.subheader("Programs with combined fit 2 or more (primary or secondary)")
                 st.altair_chart(hbar(pd.Series({k: int((v[k].fillna(0) >= 2).sum()) for k in KEYS}), "program"),
                                 use_container_width=True)
             l, r = st.columns(2)
@@ -305,8 +348,10 @@ def main():
     with tabs[1]:
         cols = ["id", "title", "primary", "primary_score", "secondary", "call", "role", "oac_track",
                 *KEYS, "summary", "checks"]
+        if split and st.checkbox("Show serves / builds for each program", False):
+            cols += [f"{k}_{x}" for k in KEYS for x in ("s", "b")]
         st.dataframe(v[cols], use_container_width=True, hide_index=True, height=600,
-                     column_config={k: st.column_config.NumberColumn(k, width="small") for k in KEYS})
+                     column_config={k: st.column_config.NumberColumn(k, width="small", format="%.2f") for k in KEYS})
 
     with tabs[2]:
         if v.empty:
@@ -326,10 +371,26 @@ def main():
                 st.warning("Consistency: " + row["checks"])
             st.markdown(f"**Summary:** {row['summary']}")
             st.markdown(f"**Computing contribution:** {row['contribution']}")
-            sc = pd.Series({k: row[k] for k in KEYS}).fillna(0).astype(int)
-            st.altair_chart(hbar(sc, "program", order=KEYS).encode(
-                x=alt.X("proposals:Q", title="Score (0-3)", scale=alt.Scale(domain=[0, 3]))),
-                use_container_width=True)
+            if split:
+                sb = pd.DataFrame([{"program": k, "score": "serves", "value": row[f"{k}_s"] or 0} for k in KEYS] +
+                                  [{"program": k, "score": "builds", "value": row[f"{k}_b"] or 0} for k in KEYS] +
+                                  [{"program": k, "score": "combined", "value": row[k] or 0} for k in KEYS])
+                st.altair_chart(alt.Chart(sb).mark_bar(cornerRadiusEnd=4).encode(
+                    x=alt.X("value:Q", title="Score (0-3)", scale=alt.Scale(domain=[0, 3])),
+                    y=alt.Y("program:N", sort=KEYS, title=None),
+                    yOffset=alt.YOffset("score:N", sort=["serves", "builds", "combined"]),
+                    color=alt.Color("score:N", sort=["serves", "builds", "combined"],
+                                    scale=alt.Scale(range=["#2a6fdb", "#e08a2e", "#5b6474"]),
+                                    legend=alt.Legend(orient="top", title=None)),
+                    tooltip=["program", "score", "value"],
+                ).properties(height=13 * 3 * 4 * 2), use_container_width=True)
+            else:
+                sc = pd.Series({k: row[k] for k in KEYS}).fillna(0)
+                st.altair_chart(hbar(sc, "program", order=KEYS).encode(
+                    x=alt.X("proposals:Q", title="Score (0-3)", scale=alt.Scale(domain=[0, 3]))),
+                    use_container_width=True)
+            st.caption(f"Model's own pick: primary {row['model_primary'] or '?'}, secondary "
+                       f"{row['model_secondary'] or 'none'}, call {row['model_call'] or '?'}")
             l, r2 = st.columns(2)
             with l:
                 st.markdown(f"**Role of computing:** `{row['role']}`")
@@ -352,7 +413,7 @@ def main():
                 st.json(r)
 
     with tabs[3]:
-        out = v.drop(columns=["top_score"])
+        out = v.drop(columns=["top_score", "split"])
         st.download_button("CSV (filtered rows)", out.to_csv(index=False).encode(),
                            "cise_programs.csv", "text/csv")
         try:
@@ -365,8 +426,10 @@ def main():
 
     with tabs[4]:
         st.markdown(
-            "- **Scores** are the model's 0-3 fit for each program: 3 = a natural submission to it, "
-            "2 = credible secondary home, 1 = touches its topics, 0 = none.\n"
+            "- **Scores** are 0-3 per program: 3 = squarely its area, 2 = substantial part, 1 = touches it, "
+            "0 = none. With the r03 rubric each program has `serves` (the data's content and users) and "
+            "`builds` (the proposal's own computing work); the slider in the sidebar weights them into the "
+            "combined fit shown in the table.\n"
             "- **Program queue** (sidebar) lists every proposal scoring at least N in one program, "
             "primary or not: the list to hand that program's officers.\n"
             "- **Role of computing**: `research_advance` (new computing knowledge), "
