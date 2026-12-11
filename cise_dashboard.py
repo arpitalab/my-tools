@@ -14,6 +14,8 @@ Checks the model's own consistency, in the "Checks" column:
         primary OAC with score >= 2                      -> oac
         primary score 3 and role research_advance/mixed  -> cise_core
         otherwise                                        -> unclear
+  - role_vs_primary: primary OAC with role research_advance, or role
+    infrastructure_service with a primary other than OAC (the rules allow both; read them)
   - secondary_low: a listed secondary program scores below 2
 
     streamlit run cise_dashboard.py
@@ -36,7 +38,7 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 
 PROGRAMS = {
     "AF": "Algorithmic Foundations",
@@ -146,6 +148,10 @@ def load(path_str: str, stamp: float):
         expected = rule_call(scores, role, primary)
         if call and call != expected:
             checks.append(f"call_vs_rules (rules say {expected})")
+        if primary == "OAC" and role == "research_advance":
+            checks.append("role_vs_primary (OAC but research_advance)")
+        elif role == "infrastructure_service" and primary and primary != "OAC":
+            checks.append(f"role_vs_primary (infrastructure_service but {primary})")
         low = [s for s in secondary if (scores.get(s) or 0) < 2]
         if low:
             checks.append("secondary_low: " + ", ".join(low))
